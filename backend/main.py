@@ -15,6 +15,7 @@ browser honours.
 """
 
 import ast
+import io
 import ipaddress
 import json
 import mimetypes
@@ -31,10 +32,12 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import yt_dlp
 from curl_cffi import requests as curl_requests
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
+from yt_dlp.cookies import YoutubeDLCookieJar
 from yt_dlp.networking import Request as YdlRequest
 from yt_dlp.networking.exceptions import HTTPError as YdlHTTPError
 from yt_dlp.version import __version__ as YT_DLP_VERSION
@@ -46,7 +49,8 @@ app = FastAPI(
 )
 
 # Frontend is hosted on a different origin (GitHub Pages), so allow every origin.
-# The API is read-only and stateless — no cookies or credentials are involved.
+# The API is read-only and stateless. Optional login cookies arrive in the
+# request body, live only in that request's yt-dlp session, and are never stored.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -101,6 +105,9 @@ MAX_STREAMRIZZ_FOLDER_ENTRIES = 500
 
 class ExtractRequest(BaseModel):
     url: str
+    # Optional login session: a `name=value; ...` Cookie header or a Netscape
+    # cookies.txt export.
+    cookies: str | None = None
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -1236,26 +1243,66 @@ def add_x_auth_cookies(ydl, auth_token: str | None, ct0: str | None) -> bool:
 
     for domain in (".x.com", ".twitter.com"):
         for name, value in (("auth_token", auth_token), ("ct0", ct0)):
-            ydl.cookiejar.set_cookie(Cookie(
-                version=0,
-                name=name,
-                value=value,
-                port=None,
-                port_specified=False,
-                domain=domain,
-                domain_specified=True,
-                domain_initial_dot=True,
-                path="/",
-                path_specified=True,
-                secure=True,
-                expires=None,
-                discard=True,
-                comment=None,
-                comment_url=None,
-                rest={"HttpOnly": None},
-                rfc2109=False,
-            ))
+            set_session_cookie(ydl, domain, name, value)
     return True
+
+
+def set_session_cookie(ydl, domain: str, name: str, value: str) -> None:
+    ydl.cookiejar.set_cookie(Cookie(
+        version=0,
+        name=name,
+        value=value,
+        port=None,
+        port_specified=False,
+        domain=domain,
+        domain_specified=True,
+        domain_initial_dot=True,
+        path="/",
+        path_specified=True,
+        secure=True,
+        expires=None,
+        discard=True,
+        comment=None,
+        comment_url=None,
+        rest={"HttpOnly": None},
+        rfc2109=False,
+    ))
+
+
+def add_user_cookies(ydl, url: str, raw: str | None) -> None:
+    """
+    Attach a visitor-supplied login session to this request's yt-dlp session.
+
+    Accepts a Netscape cookies.txt export (domains come from the file) or a
+    `name=value; name2=value2` Cookie header, which is scoped to the site of
+    the link being fetched so it is never sent anywhere else.
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return
+    if "\t" in raw:
+        jar = YoutubeDLCookieJar(io.StringIO("# Netscape HTTP Cookie File\n" + raw + "\n"))
+        try:
+            jar.load()
+        except Exception as exc:  # noqa: BLE001 — any parse failure is the user's input
+            raise HTTPException(
+                status_code=400,
+                detail="Could not read those cookies. Paste a cookies.txt export or a name=value; ... header.",
+            ) from exc
+        for cookie in jar:
+            ydl.cookiejar.set_cookie(cookie)
+        return
+
+    if raw.lower().startswith("cookie:"):
+        raw = raw[len("cookie:"):]
+    host = (urlsplit(url).hostname or "").lower()
+    # ponytail: last two labels covers tiktok.com/x.com/instagram.com; a
+    # public-suffix list is needed for hosts like example.co.uk.
+    domain = "." + ".".join(host.split(".")[-2:])
+    for part in raw.split(";"):
+        name, sep, value = part.strip().partition("=")
+        if sep and name.strip():
+            set_session_cookie(ydl, domain, name.strip(), value.strip())
 
 
 def validate_proxy_url(proxy: str) -> str:
@@ -1347,17 +1394,80 @@ def make_ydl(
     x_authenticated: bool = False,
     streamrizz: bool = False,
     plidey: bool = False,
+    url: str | None = None,
+    cookies: str | None = None,
 ):
     opts = {
         **YDL_OPTS,
         **({"nocheckcertificate": True} if streamrizz or plidey else {}),
+        # TikTok photo posts have no video track. Let yt-dlp return them so
+        # add_tiktok_photos can fill in the images instead of failing the post
+        # (or a whole profile).
+        **({"ignore_no_formats_error": True} if url and is_tiktok_url(url) else {}),
     }
     if proxy:
         opts["proxy"] = proxy
     ydl = yt_dlp.YoutubeDL(opts)
     if x_authenticated:
         add_x_auth_cookies(ydl, *x_cookie_values())
+    if url:
+        try:
+            add_user_cookies(ydl, url, cookies)
+        except HTTPException:
+            ydl.close()
+            raise
     return ydl
+
+
+def is_tiktok_url(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    return host == "tiktok.com" or host.endswith(".tiktok.com")
+
+
+def add_tiktok_photos(ydl, info: dict) -> None:
+    """
+    yt-dlp drops the images of TikTok photo (slideshow) posts and keeps only
+    the background music, so those posts showed up as an mp3. Read the post
+    page and add each photo as an image format.
+    """
+    ie = ydl.get_info_extractor("TikTok")
+    photo_posts = [
+        entry for entry in entries_of(info)
+        if entry.get("id") and entry.get("webpage_url") and not any(
+            classify(fmt) in ("video", "stream") for fmt in entry.get("formats") or []
+        )
+    ]
+
+    def post_data(entry: dict) -> dict:
+        try:
+            data, _ = ie._extract_web_data_and_status(
+                entry["webpage_url"], entry["id"], fatal=False
+            )
+            return data or {}
+        except Exception:  # noqa: BLE001 — keep whatever yt-dlp already found
+            return {}
+
+    # One page fetch per photo post; a profile can hold dozens of them.
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        pages = list(pool.map(post_data, photo_posts))
+
+    for entry, data in zip(photo_posts, pages):
+        formats = entry.get("formats") or []
+        images = (data.get("imagePost") or {}).get("images") or []
+        for number, image in enumerate(images, 1):
+            urls = (image.get("imageURL") or {}).get("urlList") or []
+            if urls:
+                formats.append({
+                    "format_id": f"photo-{number}",
+                    "format_note": f"Photo {number}",
+                    "url": urls[0],
+                    "ext": "jpg",
+                    "width": image.get("imageWidth"),
+                    "height": image.get("imageHeight"),
+                    "vcodec": "none",
+                    "acodec": "none",
+                })
+        entry["formats"] = formats
 
 
 def is_instagram_url(url: str) -> bool:
@@ -1675,6 +1785,8 @@ def run_extraction(
         else:
             try:
                 info = ydl.extract_info(url, download=False)
+                if info and is_tiktok_url(url):
+                    add_tiktok_photos(ydl, info)
             except yt_dlp.utils.DownloadError as exc:
                 if preview_fallback and preview_reader_target(url):
                     try:
@@ -1712,7 +1824,10 @@ def run_extraction(
                 "Check the media proxy credentials or replace the blocked proxy."
             )
         elif "private" in lowered or "login" in lowered or "cookies" in lowered:
-            detail = "This post is private or requires a login, so it cannot be fetched."
+            detail = (
+                "This post is private or requires a login. Paste your login cookies "
+                "for this site and try again."
+            )
         elif "unsupported url" in lowered:
             detail = "That link is not supported. Try TikTok, Instagram, Facebook, X or Threads."
         elif "not exist" in lowered or "404" in lowered or "unavailable" in lowered:
@@ -1730,15 +1845,16 @@ def run_extraction(
     return info
 
 
-def extract_info(url: str) -> dict:
+def extract_info(url: str, cookies: str | None = None) -> dict:
     """One-shot extraction for callers that do not need the session afterwards."""
-    ydl, info = extract_with_session(url)
+    ydl, info = extract_with_session(url, cookies)
     ydl.close()
     return info
 
 
-def extract_with_session(url: str):
-    """Extract anonymously, retrying with X cookies only for an explicit auth gate."""
+def extract_with_session(url: str, cookies: str | None = None):
+    """Extract anonymously (or with the visitor's cookies), retrying with X
+    cookies only for an explicit auth gate."""
     # A small set of third-party media CDNs currently has expired certificates.
     # Keep the bypass scoped to their adapters instead of weakening every platform.
     streamrizz = bool(is_streamrizz_url(url) or streamrizz_folder_id(url))
@@ -1751,7 +1867,9 @@ def extract_with_session(url: str):
         last_error = None
         failure_counts: dict[str, int] = {}
         for proxy in proxies:
-            ydl = make_ydl(proxy=proxy, streamrizz=streamrizz, plidey=plidey)
+            ydl = make_ydl(
+                proxy=proxy, streamrizz=streamrizz, plidey=plidey, url=url, cookies=cookies
+            )
             try:
                 info = run_extraction(ydl, url, preview_fallback=False)
                 if not any(
@@ -1772,7 +1890,7 @@ def extract_with_session(url: str):
         failure_summary = ", ".join(
             f"{count}× {reason}" for reason, count in failure_counts.items()
         ) or "unknown proxy error"
-        ydl = make_ydl()
+        ydl = make_ydl(url=url, cookies=cookies)
         try:
             info = extract_preview_only(ydl, url)
             info["_media_warning"] = (
@@ -1790,7 +1908,7 @@ def extract_with_session(url: str):
                 ),
             ) from last_error
 
-    ydl = make_ydl(streamrizz=streamrizz, plidey=plidey)
+    ydl = make_ydl(streamrizz=streamrizz, plidey=plidey, url=url, cookies=cookies)
     try:
         return ydl, run_extraction(ydl, url)
     except HTTPException as exc:
@@ -1799,7 +1917,7 @@ def extract_with_session(url: str):
             raise
 
     ydl.close()
-    ydl = make_ydl(x_authenticated=True)
+    ydl = make_ydl(x_authenticated=True, url=url, cookies=cookies)
     try:
         info = run_extraction(ydl, url, x_authenticated=True)
     except Exception:
@@ -1932,12 +2050,14 @@ def build_formats(info: dict) -> list[dict]:
     )
     result = [{k: v for k, v in fmt.items() if not k.startswith("_")} for fmt in ordered[:6]]
 
-    for img in images[:6]:
+    # TikTok slideshows carry up to 35 photos, one format each.
+    for img in images[:35]:
         result.append(
             {
                 "format_id": str(img.get("format_id") or ""),
                 "url": img["url"],
-                "label": f"{img['width']}px" if img.get("width") else "Image",
+                "label": img.get("format_note")
+                or (f"{img['width']}px" if img.get("width") else "Image"),
                 "ext": img.get("ext") or "jpg",
                 "filesize": human_size(img.get("filesize") or img.get("filesize_approx")),
                 "kind": "image",
@@ -2094,7 +2214,7 @@ def healthcheck():
 @app.post("/api/extract")
 def extract(payload: ExtractRequest):
     url = (payload.url or "").strip()
-    info = extract_info(url)
+    info = extract_info(url, payload.cookies)
 
     items = [build_item(entry, i) for i, entry in enumerate(entries_of(info))]
     items = [item for item in items if item["formats"] or item["thumbnail"]]
@@ -2196,7 +2316,28 @@ def download(
     extraction (TikTok's `ttwid`, for one), so a hand-rolled request carrying
     only the headers — however correct — still gets a 403.
     """
-    ydl, info = extract_with_session(url)
+    return stream_download(url, index, format_id)
+
+
+@app.post("/api/download")
+async def download_with_cookies(request: Request):
+    """
+    Same as GET /api/download for a plain HTML form POST carrying `cookies`,
+    so a login session never ends up in a URL, history or server log.
+    """
+    form = parse_qs((await request.body()).decode("utf-8", "replace"))
+    field = lambda name: (form.get(name) or [""])[0]  # noqa: E731
+    try:
+        index = max(0, int(field("index") or 0))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid item index.") from exc
+    return await run_in_threadpool(
+        stream_download, field("url"), index, field("format_id") or None, field("cookies") or None
+    )
+
+
+def stream_download(url: str, index: int, format_id: str | None, cookies: str | None = None):
+    ydl, info = extract_with_session(url, cookies)
     try:
         items = entries_of(info)
 
@@ -2568,6 +2709,29 @@ def _self_check() -> None:
         assert cookies[(".x.com", "ct0")] == "test-csrf"
     finally:
         cookie_ydl.close()
+
+    user_ydl = make_ydl(
+        url="https://www.tiktok.com/@someone", cookies="Cookie: sessionid=abc; tt_csrf=x=y"
+    )
+    try:
+        cookies = {(c.domain, c.name): c.value for c in user_ydl.cookiejar}
+        assert cookies == {(".tiktok.com", "sessionid"): "abc", (".tiktok.com", "tt_csrf"): "x=y"}
+        add_user_cookies(
+            user_ydl, "https://www.instagram.com/p/x/",
+            ".instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tig-session",
+        )
+        cookies = {(c.domain, c.name): c.value for c in user_ydl.cookiejar}
+        assert cookies[(".instagram.com", "sessionid")] == "ig-session"
+    finally:
+        user_ydl.close()
+
+    photo_fmts = build_formats({"formats": [
+        {"format_id": "audio", "url": "https://cdn.test/a.mp3", "ext": "mp3",
+         "vcodec": "none", "acodec": "mp3"},
+        *({"format_id": f"photo-{n}", "format_note": f"Photo {n}", "url": f"https://cdn.test/{n}.jpg",
+           "ext": "jpg", "vcodec": "none", "acodec": "none"} for n in range(1, 9)),
+    ]})
+    assert [f["label"] for f in photo_fmts if f["kind"] == "image"] == [f"Photo {n}" for n in range(1, 9)]
 
     print("self-check ok")
 

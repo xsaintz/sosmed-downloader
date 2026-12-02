@@ -32,6 +32,7 @@ const HELPER_INSTALL_URL = "https://github.com/xsaintz/sosmed-downloader/tree/ma
 // ---- Element handles -------------------------------------------------------
 const form = document.getElementById("downloadForm");
 const urlInput = document.getElementById("urlInput");
+const cookieInput = document.getElementById("cookieInput");
 const pasteBtn = document.getElementById("pasteBtn");
 const submitBtn = document.getElementById("submitBtn");
 const loadingState = document.getElementById("loadingState");
@@ -389,7 +390,12 @@ function renderMedia(data, sourceUrl) {
       entries: items.map((item) => ({
         item,
         formats: (item.formats || []).filter((fmt) => fmt.kind !== "image"),
-      })).filter(({ item, formats }) => formats.length || (!(item.formats || []).length && item.thumbnail)),
+      })).filter(({ item, formats }) => {
+        // A photo post's background music is not a video: list it under Photo only.
+        const hasPhotos = (item.formats || []).some((fmt) => fmt.kind === "image");
+        if (hasPhotos && formats.every((fmt) => fmt.kind === "audio")) return false;
+        return formats.length || (!(item.formats || []).length && item.thumbnail);
+      }),
     },
     {
       key: "photo",
@@ -505,6 +511,27 @@ results.addEventListener("click", async (event) => {
 
   const btn = event.target.closest(".format-btn");
   if (!btn || btn.dataset.busy) return;
+
+  // With login cookies, POST them instead of putting them in the link's URL.
+  const cookies = cookieInput.value.trim();
+  if (cookies && btn.tagName === "A") {
+    event.preventDefault();
+    const params = new URL(btn.href).searchParams;
+    const post = document.createElement("form");
+    post.method = "POST";
+    post.action = `${API_ROOT}/api/download`;
+    post.hidden = true;
+    for (const [name, value] of [...params, ["cookies", cookies]]) {
+      const input = document.createElement("input");
+      input.type = "hidden";
+      input.name = name;
+      input.value = value;
+      post.appendChild(input);
+    }
+    document.body.appendChild(post);
+    post.submit();
+    post.remove();
+  }
   const original = btn.innerHTML;
   btn.dataset.busy = "1";
   btn.innerHTML = '<span aria-hidden="true">⏳</span> Preparing…';
@@ -523,7 +550,7 @@ async function loadMedia(url) {
     const response = await fetch(`${API_ROOT}/api/extract`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url }),
+      body: JSON.stringify({ url, cookies: cookieInput.value.trim() || null }),
     });
     const payload = await response.json().catch(() => null);
     if (!response.ok) {

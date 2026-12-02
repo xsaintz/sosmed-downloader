@@ -88,6 +88,16 @@
           </button>
         </form>
 
+        <details class="cookie-panel">
+          <summary>Login cookies (optional)</summary>
+          <label for="cookieInput">
+            Paste cookies from a browser where you are logged in — a <code>cookies.txt</code> export
+            or a <code>name=value; name2=value2</code> Cookie header. Used only for this request, never saved.
+          </label>
+          <textarea id="cookieInput" rows="3" spellcheck="false" autocomplete="off"
+                    placeholder="sessionid=…; tt_csrf_token=…"></textarea>
+        </details>
+
         <!-- Supported platform badges -->
         <ul class="platforms" aria-label="Supported platforms">
           <li><span class="dot dot-tiktok"></span>TikTok</li>

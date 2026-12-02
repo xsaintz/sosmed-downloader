@@ -790,3 +790,38 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
   .skeleton-thumb { width: 100%; }
   .format-btn { flex: 1 1 auto; justify-content: center; }
 }
+
+/* Optional login cookies under the downloader form */
+.cookie-panel {
+  max-width: 760px;
+  margin: 12px auto 0;
+  text-align: left;
+  color: var(--text-muted);
+  font-size: 0.875rem;
+}
+
+.cookie-panel summary {
+  cursor: pointer;
+  width: fit-content;
+}
+
+.cookie-panel label {
+  display: block;
+  margin: 8px 0;
+}
+
+.cookie-panel textarea {
+  width: 100%;
+  padding: 10px 14px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font: 0.8125rem/1.4 ui-monospace, monospace;
+  resize: vertical;
+}
+
+.cookie-panel textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+}
