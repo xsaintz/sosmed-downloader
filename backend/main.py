@@ -1426,6 +1426,7 @@ def make_ydl(
         except HTTPException:
             ydl.close()
             raise
+        drop_waf_cookies(ydl)
     return ydl
 
 
@@ -1471,11 +1472,20 @@ def extract_tiktok_profile(ydl, url: str) -> dict:
         listing = ydl.extract_info(f"tiktokuser:{sec_uid}", download=False)
     finally:
         ydl.params["extract_flat"] = False
-    # Challenge + token cookies (_wafchallengeid, waforiginalreid, _waftokenid).
-    for cookie in [c for c in ydl.cookiejar if "waf" in c.name.lower()]:
-        ydl.cookiejar.clear(cookie.domain, cookie.path, cookie.name)
+    drop_waf_cookies(ydl)
     # Downloads re-resolve via webpage_url; keep it a real link.
     return {**ydl.process_ie_result(listing, download=False), "webpage_url": url}
+
+
+def drop_waf_cookies(ydl) -> None:
+    """
+    Remove TikTok WAF cookies (_waftokenid, _wafchallengeid, waforiginalreid).
+    They are bound to the browser that solved the challenge: one copied from a
+    visitor's browser, or left over from our own challenge, gets every TikTok
+    page answered with 403.
+    """
+    for cookie in [c for c in ydl.cookiejar if "waf" in c.name.lower()]:
+        ydl.cookiejar.clear(cookie.domain, cookie.path, cookie.name)
 
 
 def add_tiktok_photos(ydl, info: dict) -> None:
@@ -1866,7 +1876,8 @@ def run_extraction(
                         raise exc
     except HTTPException:
         raise
-    except yt_dlp.utils.DownloadError as exc:
+    # ExtractorError: raised directly by the yt-dlp helpers we call ourselves.
+    except (yt_dlp.utils.DownloadError, yt_dlp.utils.ExtractorError) as exc:
         message = str(exc)
         lowered = message.lower()
         if is_x_auth_gate(url, exc) and not x_auth_configured():
@@ -2835,6 +2846,13 @@ def _self_check() -> None:
         )
         cookies = {(c.domain, c.name): c.value for c in user_ydl.cookiejar}
         assert cookies[(".instagram.com", "sessionid")] == "ig-session"
+        # A browser-bound TikTok WAF token from the visitor must not survive.
+        add_user_cookies(
+            user_ydl, "https://www.tiktok.com/@x",
+            "www.tiktok.com	FALSE	/	FALSE	0	_waftokenid	browser-bound",
+        )
+        drop_waf_cookies(user_ydl)
+        assert not [c for c in user_ydl.cookiejar if c.name == "_waftokenid"]
     finally:
         user_ydl.close()
 
