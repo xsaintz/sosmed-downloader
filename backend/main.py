@@ -666,35 +666,37 @@ def extract_plidey(url: str) -> dict:
         session.close()
 
 
+# Known domains of the same video host. It hops domains often; unknown ones
+# with the same /f/ and /d/ URL shape are still tried by streamrizz_lookalike.
+STREAMRIZZ_HOSTS = ("streamrizz.com", "tribunvideo.com", "jvplayer.org")
+
+
+def is_streamrizz_host(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    return host.removeprefix("www.") in STREAMRIZZ_HOSTS
+
+
+def streamrizz_path_id(url: str, kinds: str) -> str | None:
+    """Id from a Streamrizz-shaped path (`/f/<id>` folder, `/d|e/<id>` video), any host."""
+    match = re.fullmatch(rf"/[{kinds}]/([A-Za-z0-9_-]+)/?", urlsplit(url).path)
+    return match.group(1) if match else None
+
+
 def is_streamrizz_url(url: str) -> bool:
-    parts = urlsplit(url)
-    return (
-        (parts.hostname or "").lower() in ("streamrizz.com", "www.streamrizz.com")
-        and re.fullmatch(r"/[de]/[A-Za-z0-9_-]+/?", parts.path) is not None
-    )
+    return is_streamrizz_host(url) and streamrizz_path_id(url, "de") is not None
 
 
 def streamrizz_folder_id(url: str) -> str | None:
-    parts = urlsplit(url)
-    host = (parts.hostname or "").lower()
-    if host not in (
-        "streamrizz.com",
-        "www.streamrizz.com",
-        "tribunvideo.com",
-        "www.tribunvideo.com",
-    ):
-        return None
-    match = re.fullmatch(r"/f/([A-Za-z0-9_-]+)/?", parts.path)
-    return match.group(1) if match else None
+    return streamrizz_path_id(url, "f") if is_streamrizz_host(url) else None
 
 
 def streamrizz_folder_page_numbers(folder_url: str, page_urls: list[str]) -> list[int]:
     """Return the bounded page range advertised by one Streamrizz folder page."""
-    folder_id = streamrizz_folder_id(folder_url)
+    folder_id = streamrizz_path_id(folder_url, "f")
     numbers = {1}
     for raw_url in page_urls:
         page_url = urljoin(folder_url, raw_url)
-        if streamrizz_folder_id(page_url) != folder_id:
+        if streamrizz_path_id(page_url, "f") != folder_id:
             continue
         values = parse_qs(urlsplit(page_url).query).get("p", [])
         if len(values) != 1 or not values[0].isdigit():
@@ -986,15 +988,40 @@ def read_page(
         response.close()
 
 
+def read_streamrizz_page(ydl, url: str, referer: str | None = None) -> tuple[str, str]:
+    """Read a page, following the JS hop old domains use to reach the current mirror.
+
+    Retired domains answer with a "Validating browser..." page whose script calls
+    location.replace() on the same path at the new domain. Returns (html, final_url).
+    """
+    page = read_page(ydl, url, referer)
+    match = re.search(r"location\.replace\(\s*['\"]([^'\"]+)['\"]", page)
+    if match:
+        target = urljoin(url, match.group(1))
+        if target != url and urlsplit(target).path == urlsplit(url).path:
+            ensure_public_url(target)
+            return read_page(ydl, target, referer), target
+    return page, url
+
+
 def extract_streamrizz_folder(ydl, url: str) -> dict:
     """Expose a folder as lightweight entries; resolve only the chosen video later."""
-    folder_id = streamrizz_folder_id(url)
+    folder_id = streamrizz_path_id(url, "f")
     if not folder_id:
         raise yt_dlp.utils.DownloadError("Invalid Streamrizz folder URL.")
 
-    folder_url = f"https://streamrizz.com/f/{folder_id}"
+    origin = urlsplit(url)
+    page, final_url = read_streamrizz_page(
+        ydl, f"{origin.scheme}://{origin.netloc}/f/{folder_id}", url
+    )
+    final = urlsplit(final_url)
+    folder_url = f"{final.scheme}://{final.netloc}/f/{folder_id}"
+
+    def same_site(link: str) -> bool:
+        return urlsplit(link).netloc == final.netloc
+
     parser = StreamrizzFolderParser()
-    parser.feed(read_page(ydl, folder_url, url))
+    parser.feed(page)
 
     parsers = [parser]
     for page_number in streamrizz_folder_page_numbers(folder_url, parser.page_urls)[1:]:
@@ -1007,7 +1034,11 @@ def extract_streamrizz_folder(ydl, url: str) -> dict:
     raw_entries = (raw for page_parser in parsers for raw in page_parser.entries)
     for raw in raw_entries:
         video_page = urljoin(folder_url, raw["url"])
-        if not is_streamrizz_url(video_page) or video_page in seen_entries:
+        if (
+            not same_site(video_page)
+            or not streamrizz_path_id(video_page, "de")
+            or video_page in seen_entries
+        ):
             continue
         raw_thumbnail = raw.get("thumbnail")
         thumbnail = urljoin(folder_url, raw_thumbnail) if raw_thumbnail else None
@@ -1046,7 +1077,11 @@ def extract_streamrizz_folder(ydl, url: str) -> dict:
     raw_folders = (raw for page_parser in parsers for raw in page_parser.folders)
     for raw in raw_folders:
         child_url = urljoin(folder_url, raw["url"])
-        if not streamrizz_folder_id(child_url) or child_url in seen_folders:
+        if (
+            not same_site(child_url)
+            or not streamrizz_path_id(child_url, "f")
+            or child_url in seen_folders
+        ):
             continue
         try:
             ensure_public_url(child_url)
@@ -1059,7 +1094,7 @@ def extract_streamrizz_folder(ydl, url: str) -> dict:
 
     parent_path = next((page_parser.parent_url for page_parser in parsers if page_parser.parent_url), None)
     parent_url = urljoin(folder_url, parent_path) if parent_path else None
-    if parent_url and not streamrizz_folder_id(parent_url):
+    if parent_url and not (same_site(parent_url) and streamrizz_path_id(parent_url, "f")):
         parent_url = None
 
     if not entries and not folders:
@@ -1077,20 +1112,44 @@ def extract_streamrizz_folder(ydl, url: str) -> dict:
     }
 
 
+def streamrizz_iframe_path(page: str) -> str:
+    """Player iframe path: newer pages inline it (`var SRC = '/ip129jk?id=..&t=..'`),
+    older ones split it into `iframeId` and `embedToken`."""
+    match = re.search(r"['\"](/[A-Za-z0-9_-]+\?id=[^'\"\s&]+&t=[^'\"\s]+)['\"]", page)
+    if match:
+        return match.group(1)
+    return "/ip129jk?" + urlencode({
+        "id": js_string(page, "iframeId"),
+        "t": js_string(page, "embedToken"),
+    })
+
+
+def streamrizz_lookalike(ydl, url: str) -> dict | None:
+    """Try the Streamrizz adapters on an unknown domain with its URL shape, so the
+    next mirror works without a code change. None when the page is not one."""
+    if has_site_extractor(url):
+        return None
+    try:
+        if streamrizz_path_id(url, "f"):
+            return extract_streamrizz_folder(ydl, url)
+        if streamrizz_path_id(url, "de"):
+            return extract_streamrizz(ydl, url)
+    except yt_dlp.utils.DownloadError:
+        return None
+    return None
+
+
 def extract_streamrizz(ydl, url: str) -> dict:
     """Resolve Streamrizz's short-lived player URL, then let yt-dlp parse HTML5 media."""
     try:
-        page = read_page(ydl, url)
+        page, page_url = read_streamrizz_page(ydl, url)
         outer = MediaPageParser()
         outer.feed(page)
-        iframe_url = urljoin(url, "/ip129jk?" + urlencode({
-            "id": js_string(page, "iframeId"),
-            "t": js_string(page, "embedToken"),
-        }))
-        player_url = js_string(read_page(ydl, iframe_url, url), "playerPath")
-        player = urlsplit(player_url)
-        if player.scheme not in ("http", "https") or player.hostname != "streamrizz.com":
+        iframe_url = urljoin(page_url, streamrizz_iframe_path(page))
+        player_url = js_string(read_page(ydl, iframe_url, page_url), "playerPath")
+        if urlsplit(player_url).scheme not in ("http", "https"):
             raise yt_dlp.utils.DownloadError("Streamrizz returned an invalid player URL.")
+        ensure_public_url(player_url)
 
         info = ydl.extract_info(player_url, download=False)
     except yt_dlp.utils.DownloadError:
@@ -1842,6 +1901,8 @@ def run_extraction(
                 info = extract_public_page(url)
         elif vid3y_media(url):
             info = extract_vid3y(ydl, url)
+        elif lookalike := streamrizz_lookalike(ydl, url):
+            info = lookalike
         elif is_instagram_url(url):
             try:
                 info = extract_instagram(ydl, url)
@@ -2645,6 +2706,17 @@ def _self_check() -> None:
     assert streamrizz_folder_id("https://tribunvideo.com/f/abc_123-x") == "abc_123-x"
     assert streamrizz_folder_id("https://streamrizz.com/f/abc_123-x") == "abc_123-x"
     assert streamrizz_folder_id("https://tribunvideo.com/d/abc_123-x") is None
+    assert streamrizz_folder_id("https://www.jvplayer.org/f/5x36og3a3g4") == "5x36og3a3g4"
+    assert is_streamrizz_url("https://jvplayer.org/d/0srjtao4vrz8")
+    assert streamrizz_folder_id("https://newmirror.example/f/abc") is None
+    assert streamrizz_path_id("https://newmirror.example/f/abc", "f") == "abc"
+    assert streamrizz_path_id("https://newmirror.example/e/abc/", "de") == "abc"
+    assert streamrizz_iframe_path(
+        "var SRC = '/ip129jk?id=38a&t=eyJ.abc';"
+    ) == "/ip129jk?id=38a&t=eyJ.abc"
+    assert streamrizz_iframe_path(
+        "const iframeId = '38a'; const embedToken = 'eyJ.abc';"
+    ) == "/ip129jk?id=38a&t=eyJ.abc"
     assert videeyss_id("https://videeyss.shop/DFNXJw7g1") == "DFNXJw7g1"
     assert videeyss_id("https://www.videeyss.shop/abc_123-x/") == "abc_123-x"
     assert videeyss_id("https://videeyss.shop/a/b") is None
