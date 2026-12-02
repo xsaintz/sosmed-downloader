@@ -1,9 +1,10 @@
 {
   "manifest_version": 3,
   "name": "Saveflow Helper",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Detect media loaded after you interact with a source page and return it to Saveflow.",
   "permissions": [
+    "cookies",
     "downloads",
     "storage",
     "tabs",

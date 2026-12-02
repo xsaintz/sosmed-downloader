@@ -43,3 +43,16 @@ test("builds the official TVID MP4 fallback request from a signed HLS URL", () =
   });
   assert.equal(media.tvidFallbackRequest("https://cdn.example/master.m3u8"), null);
 });
+
+test("formats browser cookies as a Netscape cookies.txt export", () => {
+  const text = media.cookiesToNetscape([
+    { domain: ".instagram.com", hostOnly: false, path: "/", secure: true, httpOnly: true,
+      expirationDate: 1893456000.5, name: "sessionid", value: "abc" },
+    { domain: "www.tiktok.com", hostOnly: true, path: "/", secure: false, httpOnly: false,
+      name: "tt_csrf_token", value: "x=y" },
+  ]);
+  assert.equal(text, [
+    "#HttpOnly_.instagram.com\tTRUE\t/\tTRUE\t1893456000\tsessionid\tabc",
+    "www.tiktok.com\tFALSE\t/\tFALSE\t0\ttt_csrf_token\tx=y",
+  ].join("\n"));
+});

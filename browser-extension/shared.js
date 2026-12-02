@@ -118,8 +118,23 @@
     return `${kind === "image" ? "saveflow-image" : "saveflow-video"}-${index + 1}.${ext}`;
   }
 
+  /** chrome.cookies.Cookie[] -> Netscape cookies.txt lines (what Saveflow's backend reads). */
+  function cookiesToNetscape(cookies) {
+    return (cookies || []).map((cookie) => [
+      // yt-dlp keeps HttpOnly cookies (e.g. Instagram's sessionid) via this prefix.
+      `${cookie.httpOnly ? "#HttpOnly_" : ""}${cookie.domain}`,
+      cookie.hostOnly ? "FALSE" : "TRUE",
+      cookie.path || "/",
+      cookie.secure ? "TRUE" : "FALSE",
+      Math.floor(cookie.expirationDate || 0),
+      cookie.name,
+      cookie.value,
+    ].join("\t")).join("\n");
+  }
+
   const api = {
     asHttpUrl,
+    cookiesToNetscape,
     classify,
     extensionOf,
     filenameFromUrl,
