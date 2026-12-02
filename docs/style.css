@@ -96,8 +96,7 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
 
 .brand-text { font-size: 21px; font-weight: 700; letter-spacing: -0.3px; }
 /* The reference highlights part of a heading with <em>; reused as brand accent */
-.brand-text em,
-.footer-brand em { font-style: normal; color: var(--accent-soft); }
+.brand-text em { font-style: normal; color: var(--accent-soft); }
 
 .site-nav { display: flex; gap: 28px; }
 .site-nav a {
@@ -759,98 +758,6 @@ html:has(.viewer[open]) { overflow: hidden; }
 .preview-only { color: var(--text-muted); font-size: 13px; }
 
 /* -------------------------------------------------------------------------
-   Generic sections
-   ------------------------------------------------------------------------- */
-.section { padding: 86px 0; }
-.section-alt { background: #0a0e14; border-block: 1px solid var(--border); }
-
-.section-heading { max-width: 620px; margin: 0 auto 52px; text-align: center; }
-.section-heading h2 { font-size: clamp(1.7rem, 3.6vw, 2.3rem); letter-spacing: -.6px; }
-/* Reference pattern: an <em> inside the heading carries the accent colour */
-.section-heading h2 em { font-style: normal; color: var(--accent-soft); }
-.heading-rule {
-  display: block;
-  width: 46px; height: 3px;
-  margin: 16px auto 0;
-  border-radius: 3px;
-  background: var(--grad);
-}
-.section-heading p { margin-top: 16px; color: var(--text-muted); font-weight: 300; }
-
-/* Steps */
-.steps {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-  gap: 22px;
-}
-.steps li {
-  position: relative;
-  padding: 30px 26px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-}
-.step-num {
-  display: block;
-  margin-bottom: 12px;
-  background: var(--grad);
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  font-size: 30px;
-  font-weight: 900;
-}
-.steps h3 { font-size: 18px; }
-.steps p { margin-top: 8px; color: var(--text-muted); font-size: 14.5px; font-weight: 300; }
-.steps em { font-style: normal; color: var(--text); }
-
-/* Feature cards */
-.feature-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-  gap: 22px;
-}
-.feature-card {
-  padding: 30px 26px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  transition: transform .3s, border-color .3s;
-}
-.feature-card:hover { transform: translateY(-5px); border-color: var(--accent); }
-.feature-icon {
-  display: grid;
-  place-items: center;
-  width: 46px; height: 46px;
-  margin-bottom: 18px;
-  border-radius: 12px;
-  background: rgba(75, 142, 241, .12);
-  color: var(--accent-soft);
-}
-.feature-card h3 { font-size: 17px; }
-.feature-card p { margin-top: 8px; color: var(--text-muted); font-size: 14.5px; font-weight: 300; }
-
-/* -------------------------------------------------------------------------
-   Footer
-   ------------------------------------------------------------------------- */
-.site-footer { padding: 40px 0; border-top: 1px solid var(--border); }
-.footer-inner {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-.footer-brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 9px;
-  font-size: 19px;
-  font-weight: 700;
-}
-.footer-note { color: var(--text-muted); font-size: 13.5px; }
-
-/* -------------------------------------------------------------------------
    Animations
    ------------------------------------------------------------------------- */
 @keyframes spin { to { transform: rotate(360deg); } }
@@ -908,7 +815,6 @@ html:has(.viewer[open]) { overflow: hidden; }
 
 @media (max-width: 520px) {
   .hero { padding: 56px 0 72px; }
-  .section { padding: 62px 0; }
   .paste-btn span { display: none; }
   .paste-btn { padding: 10px 12px; }
   .skeleton-body { flex-direction: column; }

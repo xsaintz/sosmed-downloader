@@ -41,6 +41,7 @@ from pydantic import BaseModel
 from yt_dlp.cookies import YoutubeDLCookieJar
 from yt_dlp.networking import Request as YdlRequest
 from yt_dlp.networking.exceptions import HTTPError as YdlHTTPError
+from yt_dlp.utils import traverse_obj
 from yt_dlp.version import __version__ as YT_DLP_VERSION
 
 app = FastAPI(
@@ -104,6 +105,9 @@ CHUNK_SIZE = 512 * 1024
 # CDN links stay valid for hours; 5 minutes keeps them well inside that.
 SESSION_TTL = 300
 MAX_SESSIONS = 64
+# Each profile video costs one page fetch; past ~30 a request outlives
+# serverless timeouts. Newest videos come first.
+MAX_PROFILE_VIDEOS = 30
 MAX_HTML_BYTES = 2_000_000
 MAX_STREAMRIZZ_FOLDER_PAGES = 25
 MAX_STREAMRIZZ_FOLDER_ENTRIES = 500
@@ -1430,6 +1434,50 @@ def is_tiktok_url(url: str) -> bool:
     return host == "tiktok.com" or host.endswith(".tiktok.com")
 
 
+def extract_tiktok_profile(ydl, url: str) -> dict:
+    """
+    yt-dlp's TikTok profile extractor never solves TikTok's WAF JS challenge
+    (its video extractor does), so every profile link failed with "Unable to
+    extract secondary user ID". Solve it here and list the profile through the
+    `tiktokuser:<secUid>` form.
+
+    The challenge's WAF cookies are required by the video-list API but make
+    TikTok answer 403 on every video page, so list first, drop them, then
+    resolve the videos.
+    """
+    # ponytail: leans on yt-dlp private helpers; drop once upstream's
+    # TikTokUserIE solves the challenge itself.
+    ie = ydl.get_info_extractor("TikTokUser")
+    user = ie._match_id(url)
+
+    def user_data():
+        page = ie._download_webpage(
+            url, user, "Downloading user webpage", impersonate=True, fatal=False,
+            headers=ie._generate_blockbuster_headers(),
+        ) or ""
+        return page, ie._get_universal_data(page, user)
+
+    page, data = user_data()
+    if not data:
+        ie._solve_challenge_and_set_cookies(page)
+        _, data = user_data()
+    sec_uid = traverse_obj(data, ("webapp.user-detail", "userInfo", "user", "secUid", {str}))
+    if not sec_uid:
+        return ydl.extract_info(url, download=False)
+
+    ydl.params["playlistend"] = MAX_PROFILE_VIDEOS
+    ydl.params["extract_flat"] = "in_playlist"
+    try:
+        listing = ydl.extract_info(f"tiktokuser:{sec_uid}", download=False)
+    finally:
+        ydl.params["extract_flat"] = False
+    # Challenge + token cookies (_wafchallengeid, waforiginalreid, _waftokenid).
+    for cookie in [c for c in ydl.cookiejar if "waf" in c.name.lower()]:
+        ydl.cookiejar.clear(cookie.domain, cookie.path, cookie.name)
+    # Downloads re-resolve via webpage_url; keep it a real link.
+    return {**ydl.process_ie_result(listing, download=False), "webpage_url": url}
+
+
 def add_tiktok_photos(ydl, info: dict) -> None:
     """
     yt-dlp drops the images of TikTok photo (slideshow) posts and keeps only
@@ -1799,7 +1847,10 @@ def run_extraction(
             info = extract_x_media(ydl, url)
         else:
             try:
-                info = ydl.extract_info(url, download=False)
+                if is_tiktok_url(url) and ydl.get_info_extractor("TikTokUser").suitable(url):
+                    info = extract_tiktok_profile(ydl, url)
+                else:
+                    info = ydl.extract_info(url, download=False)
                 if info and is_tiktok_url(url):
                     add_tiktok_photos(ydl, info)
             except yt_dlp.utils.DownloadError as exc:
@@ -1840,8 +1891,9 @@ def run_extraction(
             )
         elif "private" in lowered or "login" in lowered or "cookies" in lowered:
             detail = (
-                "This post is private or requires a login. Paste your login cookies "
-                "for this site and try again."
+                "This post or account is private or requires a login. Paste login "
+                "cookies for this site; for a private account they must come from an "
+                "account that follows it."
             )
         elif "unsupported url" in lowered:
             detail = "That link is not supported. Try TikTok, Instagram, Facebook, X or Threads."
