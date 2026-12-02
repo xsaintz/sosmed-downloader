@@ -224,6 +224,122 @@ function downloadUrl(sourceUrl, item, format) {
     `&format_id=${encodeURIComponent(format?.format_id || "")}`;
 }
 
+/** Same file, served for display (and seeking) instead of as an attachment. */
+function previewUrl(sourceUrl, item, format) {
+  return `${downloadUrl(sourceUrl, item, format)}&inline=1`;
+}
+
+// ---- Media viewer ----------------------------------------------------------
+// Every photo and video of the active tab, browsable before downloading.
+
+const PREVIEW_KINDS = new Set(["image", "video", "audio"]);
+const viewer = document.getElementById("viewer");
+const viewerStage = document.getElementById("viewerStage");
+const viewerStrip = document.getElementById("viewerStrip");
+const viewerCount = document.getElementById("viewerCount");
+let viewerSlides = [];
+let viewerIndex = 0;
+
+/** Card format buttons that can be previewed, as viewer slides. */
+function cardSlides(card, item, formats, sourceUrl) {
+  const buttons = card.querySelectorAll(".format-btn");
+  const images = formats.filter((fmt) => fmt.kind === "image");
+  // Photo cards show every photo; video cards show their best file only.
+  const shown = images.length ? images : formats.filter((fmt) => PREVIEW_KINDS.has(fmt.kind)).slice(0, 1);
+  return shown.map((fmt) => ({
+    kind: fmt.kind,
+    // Try the CDN directly (fast, no server hop); fall back to the API proxy,
+    // which replays the cookies/headers the CDN wants.
+    src: fmt.direct_url || fmt.url || previewUrl(sourceUrl, item, fmt),
+    fallback: fmt.direct_url ? "" : previewUrl(sourceUrl, item, fmt),
+    poster: item.thumbnail_proxy ? "" : item.thumbnail || "",
+    button: buttons[formats.indexOf(fmt)],
+  }));
+}
+
+/** Point a media element at `src`, switching to the proxy once if it fails. */
+function loadWithFallback(el, slide) {
+  el.referrerPolicy = "no-referrer";
+  el.addEventListener("error", () => {
+    if (slide.fallback && el.src !== slide.fallback) {
+      el.src = slide.fallback;
+    } else {
+      el.replaceWith(Object.assign(document.createElement("p"), {
+        className: "viewer-empty", textContent: "Preview unavailable — download still works.",
+      }));
+    }
+  });
+  el.src = slide.src;
+  return el;
+}
+
+function showSlide(index) {
+  viewerIndex = (index + viewerSlides.length) % viewerSlides.length;
+  const slide = viewerSlides[viewerIndex];
+  let el;
+  if (slide.kind === "image") {
+    el = document.createElement("img");
+    el.alt = "";
+    el.draggable = false; // native image drag would swallow the swipe
+  } else {
+    el = document.createElement(slide.kind === "audio" ? "audio" : "video");
+    Object.assign(el, { controls: true, autoplay: true, playsInline: true, preload: "metadata" });
+    if (slide.poster) el.poster = slide.poster;
+  }
+  viewerStage.replaceChildren(loadWithFallback(el, slide));
+  viewerCount.textContent = `${viewerIndex + 1} / ${viewerSlides.length}`;
+  viewer.classList.toggle("is-single", viewerSlides.length < 2);
+  viewerStrip.querySelectorAll("button").forEach((thumb, i) => {
+    thumb.classList.toggle("is-active", i === viewerIndex);
+    if (i === viewerIndex) thumb.scrollIntoView({ block: "nearest", inline: "center" });
+  });
+  // Warm the next photo so arrowing through a carousel feels instant.
+  const next = viewerSlides[(viewerIndex + 1) % viewerSlides.length];
+  if (next.kind === "image") Object.assign(new Image(), { referrerPolicy: "no-referrer", src: next.src });
+}
+
+function openViewer(slides, start) {
+  viewerSlides = slides;
+  viewerStrip.innerHTML = slides.length < 2 ? "" : slides.map((slide, i) => `
+    <button type="button" data-goto="${i}" aria-label="Item ${i + 1}">
+      ${slide.kind === "image"
+        ? `<img src="${escapeHtml(slide.src)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
+        : `<span aria-hidden="true">${slide.kind === "audio" ? "♪" : "▶"}</span>`}
+    </button>`).join("");
+  viewerStrip.querySelectorAll("img").forEach((img, i) => {
+    img.addEventListener("error", () => {
+      const slide = slides.filter((s) => s.kind === "image")[i];
+      if (slide?.fallback && img.src !== slide.fallback) img.src = slide.fallback;
+    }, { once: true });
+  });
+  viewer.showModal();
+  showSlide(start);
+}
+
+viewer.addEventListener("close", () => viewerStage.replaceChildren());
+viewer.addEventListener("click", (event) => {
+  if (event.target === viewer || event.target.closest("#viewerClose")) return viewer.close();
+  const step = event.target.closest("[data-step]");
+  if (step) return showSlide(viewerIndex + Number(step.dataset.step));
+  const goto = event.target.closest("[data-goto]");
+  if (goto) return showSlide(Number(goto.dataset.goto));
+  // Reuse the card's own button: it already handles cookies, helper and busy state.
+  if (event.target.closest("#viewerDownload")) viewerSlides[viewerIndex].button?.click();
+});
+viewer.addEventListener("keydown", (event) => {
+  if (event.target.matches("video, audio")) return; // arrows seek there
+  if (event.key === "ArrowLeft") showSlide(viewerIndex - 1);
+  if (event.key === "ArrowRight") showSlide(viewerIndex + 1);
+});
+let swipeX = null;
+viewerStage.addEventListener("pointerdown", (event) => { swipeX = event.clientX; });
+viewerStage.addEventListener("pointerup", (event) => {
+  const dx = swipeX === null ? 0 : event.clientX - swipeX;
+  swipeX = null;
+  // Photos only: on a video the same drag is the seek bar.
+  if (viewerSlides[viewerIndex].kind === "image" && Math.abs(dx) > 50) showSlide(viewerIndex + (dx < 0 ? 1 : -1));
+});
+
 /** Build one result card using only the formats from the active media tab. */
 function renderCard(item, formats, platform, index, total, sourceUrl) {
   const card = document.createElement("article");
@@ -237,17 +353,29 @@ function renderCard(item, formats, platform, index, total, sourceUrl) {
     formats.find((fmt) => fmt.kind === "video");
 
   const directPreview = previewFormat?.direct_url;
+  // Thumbnails open the viewer; the badge says how many photos are behind it.
+  const photoCount = formats.filter((fmt) => fmt.kind === "image").length;
+  const playable = formats.some((fmt) => PREVIEW_KINDS.has(fmt.kind));
+  const thumbAttrs = playable
+    ? `class="result-thumb is-previewable" role="button" tabindex="0" aria-label="Preview media"`
+    : `class="result-thumb"`;
+  const badge = !playable ? ""
+    : photoCount > 1 ? `<span class="thumb-badge">▣ ${photoCount} photos</span>`
+    : photoCount ? `<span class="thumb-badge">⤢ View</span>`
+    : `<span class="thumb-play" aria-hidden="true">▶</span>`;
   const thumb = thumbnailUrl
-    ? `<div class="result-thumb">
+    ? `<div ${thumbAttrs}>
          <img src="${escapeHtml(thumbnailUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer"
               data-fallback-thumbnail="${escapeHtml(item.helper || item.thumbnail_proxy ? "" : proxiedThumbnail)}" />
+         ${badge}
          ${duration ? `<span class="result-duration">${duration}</span>` : ""}
        </div>`
     : previewFormat && previewFormat.kind !== "stream"
-      ? `<div class="result-thumb">
+      ? `<div ${thumbAttrs}>
            ${previewFormat.kind === "image"
-             ? `<img src="${escapeHtml(directPreview || downloadUrl(sourceUrl, item, previewFormat))}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
-             : `<video src="${escapeHtml(directPreview || downloadUrl(sourceUrl, item, previewFormat))}" controls muted preload="metadata" playsinline></video>`}
+             ? `<img src="${escapeHtml(directPreview || previewUrl(sourceUrl, item, previewFormat))}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
+             : `<video src="${escapeHtml(directPreview || previewUrl(sourceUrl, item, previewFormat))}" muted preload="metadata" playsinline></video>`}
+           ${badge}
            ${duration ? `<span class="result-duration">${duration}</span>` : ""}
          </div>`
     : `<div class="result-thumb is-empty">No preview</div>`;
@@ -424,8 +552,13 @@ function renderMedia(data, sourceUrl) {
     pane.className = "media-pane";
     pane.dataset.mediaPane = group.key;
     pane.hidden = !active;
+    pane.slides = [];
     group.entries.forEach(({ item, formats }, index) => {
-      pane.appendChild(renderCard(item, formats, data.platform, index, group.entries.length, sourceUrl));
+      const card = renderCard(item, formats, data.platform, index, group.entries.length, sourceUrl);
+      const thumb = card.querySelector(".is-previewable");
+      if (thumb) thumb.dataset.slide = pane.slides.length;
+      pane.slides.push(...cardSlides(card, item, formats, sourceUrl));
+      pane.appendChild(card);
     });
     section.appendChild(pane);
   });
@@ -480,6 +613,12 @@ results.addEventListener("click", async (event) => {
       helperDownload.innerHTML = original;
       helperDownload.disabled = false;
     }, 2500);
+    return;
+  }
+
+  const preview = event.target.closest("[data-slide]");
+  if (preview) {
+    openViewer(preview.closest(".media-pane").slides, Number(preview.dataset.slide));
     return;
   }
 
@@ -539,6 +678,13 @@ results.addEventListener("click", async (event) => {
     btn.innerHTML = original;
     delete btn.dataset.busy;
   }, 6000);
+});
+
+results.addEventListener("keydown", (event) => {
+  if ((event.key === "Enter" || event.key === " ") && event.target.matches("[data-slide]")) {
+    event.preventDefault();
+    event.target.click();
+  }
 });
 
 async function loadMedia(url) {

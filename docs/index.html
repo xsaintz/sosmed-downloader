@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;500;700;900&display=swap" rel="stylesheet" />
 
-  <link rel="stylesheet" href="style.css?v=browser-helper" />
+  <link rel="stylesheet" href="style.css?v=viewer" />
   <link rel="icon" type="image/svg+xml" href="assets/logo.svg" />
 </head>
 <body>
@@ -223,6 +223,21 @@
 
   </main>
 
+  <!-- Media viewer (filled by script.js) -->
+  <dialog class="viewer" id="viewer" aria-label="Media preview">
+    <div class="viewer-top">
+      <span class="viewer-count" id="viewerCount"></span>
+      <button type="button" class="format-btn is-primary" id="viewerDownload">
+        <span aria-hidden="true">↓</span> Download
+      </button>
+      <button type="button" class="viewer-close" id="viewerClose" aria-label="Close preview">&times;</button>
+    </div>
+    <div class="viewer-stage" id="viewerStage"></div>
+    <button type="button" class="viewer-nav viewer-prev" data-step="-1" aria-label="Previous">&#8249;</button>
+    <button type="button" class="viewer-nav viewer-next" data-step="1" aria-label="Next">&#8250;</button>
+    <div class="viewer-strip" id="viewerStrip"></div>
+  </dialog>
+
   <!-- ============ FOOTER ============ -->
   <footer class="site-footer">
     <div class="container footer-inner">
@@ -236,6 +251,6 @@
     </div>
   </footer>
 
-  <script src="script.js?v=browser-helper"></script>
+  <script src="script.js?v=viewer"></script>
 </body>
 </html>

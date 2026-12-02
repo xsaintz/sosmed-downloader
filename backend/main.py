@@ -22,6 +22,7 @@ import mimetypes
 import os
 import re
 import socket
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from http.cookiejar import Cookie
@@ -32,7 +33,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import yt_dlp
 from curl_cffi import requests as curl_requests
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
@@ -97,7 +98,12 @@ STREAMING_PROTOCOLS = ("m3u8", "m3u8_native", "http_dash_segments", "mhtml")
 IMAGE_EXTS = ("jpg", "jpeg", "png", "webp", "heic", "gif", "avif", "bmp", "tif", "tiff", "svg")
 VIDEO_EXTS = ("mp4", "webm", "mov", "m4v", "mkv", "avi", "m3u8")
 
-CHUNK_SIZE = 64 * 1024
+# Bigger chunks mean fewer threadpool hops per streamed file.
+CHUNK_SIZE = 512 * 1024
+# Extract once, then reuse the session for download/thumbnail/preview requests.
+# CDN links stay valid for hours; 5 minutes keeps them well inside that.
+SESSION_TTL = 300
+MAX_SESSIONS = 64
 MAX_HTML_BYTES = 2_000_000
 MAX_STREAMRIZZ_FOLDER_PAGES = 25
 MAX_STREAMRIZZ_FOLDER_ENTRIES = 500
@@ -1736,6 +1742,13 @@ def safe_filename(title: str | None, ext: str | None) -> str:
     return f"{base or 'saveflow'}.{suffix}"
 
 
+def has_site_extractor(url: str) -> bool:
+    return any(
+        ie.suitable(url) for ie in yt_dlp.extractor.gen_extractor_classes()
+        if ie.ie_key() != "Generic"
+    )
+
+
 def run_extraction(
     ydl,
     url: str,
@@ -1747,7 +1760,9 @@ def run_extraction(
     ensure_public_url(url)
 
     try:
-        direct = probe_direct_media(ydl, url)
+        # TikTok/Instagram/X/YouTube/... pages are never raw media files; skip
+        # the extra round trip the probe would cost them.
+        direct = None if has_site_extractor(url) else probe_direct_media(ydl, url)
         if direct:
             info = direct
         elif streamrizz_folder_id(url):
@@ -1845,11 +1860,38 @@ def run_extraction(
     return info
 
 
-def extract_info(url: str, cookies: str | None = None) -> dict:
-    """One-shot extraction for callers that do not need the session afterwards."""
+_sessions: dict[tuple[str, str], tuple[float, object, dict]] = {}
+_sessions_lock = threading.Lock()
+
+
+def cached_session(url: str, cookies: str | None = None):
+    """
+    extract_with_session, memoised for SESSION_TTL seconds.
+
+    /api/extract, then every download, thumbnail and preview (a video seek is
+    one request each) reuse one extraction instead of re-resolving the post.
+    The yt-dlp session is shared too, because CDNs check the cookies it got.
+    The caller must not close the returned session.
+    """
+    key = (url, cookies or "")
+    now = time.monotonic()
+    with _sessions_lock:
+        # ponytail: evicted sessions are left to GC instead of closed, since a
+        # running stream may still hold one.
+        for stale in [k for k, (expires, _, _) in _sessions.items() if expires < now]:
+            del _sessions[stale]
+        hit = _sessions.get(key)
+    if hit:
+        return hit[1], hit[2]
     ydl, info = extract_with_session(url, cookies)
-    ydl.close()
-    return info
+    with _sessions_lock:
+        _sessions[key] = (now + SESSION_TTL, ydl, info)
+        # The frontend downloads via the canonical source_url (e.g. a resolved
+        # vm.tiktok.com short link), so answer that key from the same entry.
+        _sessions[(info.get("webpage_url") or url, key[1])] = _sessions[key]
+        while len(_sessions) > MAX_SESSIONS:
+            del _sessions[next(iter(_sessions))]
+    return ydl, info
 
 
 def extract_with_session(url: str, cookies: str | None = None):
@@ -2214,7 +2256,7 @@ def healthcheck():
 @app.post("/api/extract")
 def extract(payload: ExtractRequest):
     url = (payload.url or "").strip()
-    info = extract_info(url, payload.cookies)
+    _, info = cached_session(url, payload.cookies)
 
     items = [build_item(entry, i) for i, entry in enumerate(entries_of(info))]
     items = [item for item in items if item["formats"] or item["thumbnail"]]
@@ -2251,7 +2293,7 @@ def thumbnail(
     index: int = Query(0, ge=0, description="Which item preview to fetch."),
 ):
     """Proxy an extractor-discovered thumbnail without becoming an open URL proxy."""
-    ydl, info = extract_with_session(url)
+    ydl, info = cached_session(url)
     try:
         items = entries_of(info)
         if index >= len(items):
@@ -2276,10 +2318,8 @@ def thumbnail(
             upstream.close()
             raise
     except HTTPException:
-        ydl.close()
         raise
     except Exception as exc:
-        ydl.close()
         raise HTTPException(status_code=502, detail=f"Could not fetch the preview image: {exc}") from exc
 
     def stream_image():
@@ -2288,7 +2328,6 @@ def thumbnail(
                 yield chunk
         finally:
             upstream.close()
-            ydl.close()
 
     return StreamingResponse(
         stream_image(),
@@ -2302,6 +2341,8 @@ def download(
     url: str = Query(..., description="The original post URL, not the CDN link."),
     index: int = Query(0, ge=0, description="Which carousel item to fetch."),
     format_id: str | None = Query(None, description="Format id from /api/extract."),
+    inline: bool = Query(False, description="Serve for in-browser preview instead of saving."),
+    range_header: str | None = Header(None, alias="Range"),
 ):
     """
     Stream one media file back to the browser as an attachment.
@@ -2315,8 +2356,11 @@ def download(
     That matters: platform CDNs validate the cookies handed out during
     extraction (TikTok's `ttwid`, for one), so a hand-rolled request carrying
     only the headers — however correct — still gets a 403.
+
+    `Range` is forwarded, so `<video>` previews can seek and interrupted
+    downloads can resume; `inline=1` lets the browser display instead of save.
     """
-    return stream_download(url, index, format_id)
+    return stream_download(url, index, format_id, inline=inline, range_header=range_header)
 
 
 @app.post("/api/download")
@@ -2336,8 +2380,16 @@ async def download_with_cookies(request: Request):
     )
 
 
-def stream_download(url: str, index: int, format_id: str | None, cookies: str | None = None):
-    ydl, info = extract_with_session(url, cookies)
+def stream_download(
+    url: str,
+    index: int,
+    format_id: str | None,
+    cookies: str | None = None,
+    *,
+    inline: bool = False,
+    range_header: str | None = None,
+):
+    ydl, info = cached_session(url, cookies)
     try:
         items = entries_of(info)
 
@@ -2351,7 +2403,8 @@ def stream_download(url: str, index: int, format_id: str | None, cookies: str | 
         item = folder_item or items[index]
         selected_title = item.get("title")
         if item.get("_streamrizz_url"):
-            resolved = extract_streamrizz(ydl, item["_streamrizz_url"])
+            # Cached too, so seeking a folder video does not re-resolve its player.
+            ydl, resolved = cached_session(item["_streamrizz_url"])
             fmt = pick_raw_format(resolved, None)
             source_headers = resolved.get("http_headers") or {}
         else:
@@ -2367,7 +2420,7 @@ def stream_download(url: str, index: int, format_id: str | None, cookies: str | 
         }
         # Several CDNs (TikTok's especially) reject a plain GET but serve the
         # same file happily for a range request, which is what a browser sends.
-        headers.setdefault("Range", "bytes=0-")
+        headers["Range"] = range_header or headers.get("Range") or "bytes=0-"
 
         upstream = ydl.urlopen(YdlRequest(fmt["url"], headers=headers))
         try:
@@ -2381,10 +2434,8 @@ def stream_download(url: str, index: int, format_id: str | None, cookies: str | 
             upstream.close()
             raise
     except HTTPException:
-        ydl.close()
         raise
     except YdlHTTPError as exc:
-        ydl.close()
         host = urlsplit(fmt["url"]).hostname if fmt.get("url") else "the CDN"
         raise HTTPException(
             status_code=502,
@@ -2394,7 +2445,6 @@ def stream_download(url: str, index: int, format_id: str | None, cookies: str | 
             ),
         ) from exc
     except Exception as exc:  # noqa: BLE001 — network failures of every shape
-        ydl.close()
         raise HTTPException(
             status_code=502, detail=f"Could not reach the media file: {exc}"
         ) from exc
@@ -2405,13 +2455,22 @@ def stream_download(url: str, index: int, format_id: str | None, cookies: str | 
                 yield chunk
         finally:
             upstream.close()
-            ydl.close()
 
-    response_headers = {"Content-Disposition": content_disposition(filename)}
+    disposition = content_disposition(filename)
+    if inline:
+        disposition = disposition.replace("attachment", "inline", 1)
+    response_headers = {"Content-Disposition": disposition}
     length = upstream.headers.get("Content-Length")
     if length:
         # Lets the browser show a real progress bar instead of an unknown size.
         response_headers["Content-Length"] = length
+    status = 200
+    if upstream.status == 206:
+        response_headers["Accept-Ranges"] = "bytes"
+        if range_header and upstream.headers.get("Content-Range"):
+            # Only a client that asked for a range gets a partial response.
+            status = 206
+            response_headers["Content-Range"] = upstream.headers["Content-Range"]
 
     media_type = (
         upstream.headers.get("Content-Type")
@@ -2419,7 +2478,9 @@ def stream_download(url: str, index: int, format_id: str | None, cookies: str | 
         or "application/octet-stream"
     )
 
-    return StreamingResponse(stream(), media_type=media_type, headers=response_headers)
+    return StreamingResponse(
+        stream(), status_code=status, media_type=media_type, headers=response_headers
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2732,6 +2793,27 @@ def _self_check() -> None:
            "ext": "jpg", "vcodec": "none", "acodec": "none"} for n in range(1, 9)),
     ]})
     assert [f["label"] for f in photo_fmts if f["kind"] == "image"] == [f"Photo {n}" for n in range(1, 9)]
+
+    # One extraction serves the input URL, its canonical URL and later
+    # downloads; different cookies get their own session.
+    calls = []
+    real_extract = globals()["extract_with_session"]
+    globals()["extract_with_session"] = lambda u, c=None: (
+        calls.append(u) or ("ydl", {"webpage_url": "https://www.tiktok.com/@a/video/1"})
+    )
+    try:
+        _sessions.clear()
+        cached_session("https://vm.tiktok.com/short/")
+        cached_session("https://vm.tiktok.com/short/")
+        cached_session("https://www.tiktok.com/@a/video/1")
+        assert calls == ["https://vm.tiktok.com/short/"], calls
+        cached_session("https://vm.tiktok.com/short/", "sessionid=x")
+        assert len(calls) == 2
+    finally:
+        globals()["extract_with_session"] = real_extract
+        _sessions.clear()
+    assert has_site_extractor("https://www.instagram.com/p/abc/")
+    assert not has_site_extractor("https://cdn2.videy.co/abc.mp4")
 
     print("self-check ok")
 
